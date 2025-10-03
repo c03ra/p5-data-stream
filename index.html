@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Data Stream — Audio + PNG + Sync (controles refinados)</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.min.js"></script>
+<style>
+  html,body{
+    margin:0; padding:0; height:100vh; background:#000; overflow:hidden;
+    display:flex; align-items:center; justify-content:center; font-family:monospace;
+  }
+  canvas{display:block; max-width:100%; max-height:100%; object-fit:contain;}
+  #ui{
+    position:fixed; left:12px; top:12px; z-index:5; color:#ddd;
+    background:rgba(0,0,0,.7); border:1px solid #333; border-radius:10px; padding:10px; font-size:12px; width: 680px;
+  }
+  #ui .row{display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:6px 0;}
+  #ui button, #ui label{
+    background:#121212; color:#eee; border:1px solid #333; border-radius:8px; padding:6px 10px; cursor:pointer; font-size:12px;
+  }
+  #ui input[type=file]{display:none}
+  #ui .slider{width:140px}
+  input[type=number]{width:70px; background:#111; color:#eee; border:1px solid #333; border-radius:6px; padding:4px 6px;}
+  .pill{padding:2px 8px; border:1px solid #444; border-radius:999px; background:#0b0b0b}
+  #status{color:#aaa}
+</style>
+</head>
+<body>
+<div id="ui">
+  <div class="row">
+    <label for="audioFile">CARGAR AUDIO</label>
+    <input id="audioFile" type="file" accept="audio/*"/>
+    <button id="playBtn" disabled>PLAY</button>
+    <button id="syncBtn" disabled>REINICIAR &amp; SYNC</button>
+    <button id="resetBtn" title="Volver a defaults">RESET</button>
+    <span class="pill" id="lvlPill">LEVEL: 0.00</span>
+  </div>
+
+  <div class="row">
+    <span>SENS (VEL):</span>
+    <input id="sens" class="slider" type="range" min="0" max="300" value="140"><span id="sensVal">1.40</span>
+    <span>BRILLO (SENS):</span>
+    <input id="bright" class="slider" type="range" min="0" max="300" value="120"><span id="brightVal">1.20</span>
+    <span>INV (SENS):</span>
+    <input id="inv" class="slider" type="range" min="0" max="300" value="120"><span id="invVal">1.20</span>
+  </div>
+
+  <div class="row">
+    <label><input type="checkbox" id="strobe"> STROBO</label>
+    <span>STROBO (SENS):</span>
+    <input id="strobeSens" class="slider" type="range" min="0" max="300" value="120"><span id="strobeVal">1.20</span>
+  </div>
+
+  <div class="row">
+    <button id="pngStart">▶ START PNG</button>
+    <button id="pngStop" disabled>■ STOP PNG</button>
+    <span class="pill" id="pngStat">IDLE</span>
+  </div>
+  <div class="row">
+    <label>FPS <input id="fps" type="number" min="1" max="60" value="30" title="Frames por segundo"></label>
+    <label>FRAMES OBJ <input id="framesObj" type="number" min="0" value="0" title="0 = infinito"></label>
+    <label><input type="checkbox" id="autoStop" checked> AUTO-STOP AL FIN</label>
+    <span class="pill" id="pngSaved">0 FRAMES</span>
+    <span class="pill" id="pngElapsed">00:00</span>
+  </div>
+
+  <div id="status">Audio: STOP · Play: OFF</div>
+</div>
+
+<audio id="audio" crossorigin="anonymous" style="display:none"></audio>
+
+<script>
+/* ====== CONFIG ====== */
+const W=2500, H=800;
+const TEXT_SIZE=11, LINE=12;
+
+/* ====== ESTADO ====== */
+let rows=[], pool=[];
+let actx=null, analyser=null, sourceNode=null, buf=null;
+let isPlaying=false, exportPNGs=false;
+let exportFPS=30, exportTarget=Infinity, saved=0, lastMs=0, startMs=0;
+let prevLevel=0, STROBE=false, STROBE_SENS=1.2, strobeT=0, strobeCD=0;
+
+/* ====== CONTROLES (con 0 permitido) ====== 
+   - SENS: sensibilidad de velocidad al audio (0 = sin efecto)
+   - BRIGHT_SENS: sensibilidad del brillo al audio (0 = sin efecto; NO sube el brillo base)
+   - INVGAIN: sensibilidad de inversiones (0 = nunca invierte) 
+*/
+let SENS=1.4, BRIGHT_SENS=1.2, INVGAIN=1.2;
+
+/* ====== UI refs ====== */
+const audioEl   = document.getElementById('audio');
+const audioFile = document.getElementById('audioFile');
+const playBtn   = document.getElementById('playBtn');
+const syncBtn   = document.getElementById('syncBtn');
+const resetBtn  = document.getElementById('resetBtn');
+const statusEl  = document.getElementById('status');
+const lvlPill   = document.getElementById('lvlPill');
+
+const sens      = document.getElementById('sens'),       sensVal   = document.getElementById('sensVal');
+const bright    = document.getElementById('bright'),     brightVal = document.getElementById('brightVal');
+const inv       = document.getElementById('inv'),        invVal    = document.getElementById('invVal');
+
+const strobeCb  = document.getElementById('strobe');
+const strobeSens= document.getElementById('strobeSens'), strobeVal = document.getElementById('strobeVal');
+
+const pngStart  = document.getElementById('pngStart');
+const pngStop   = document.getElementById('pngStop');
+const pngStat   = document.getElementById('pngStat');
+const fpsIn     = document.getElementById('fps');
+const framesObjIn = document.getElementById('framesObj');
+const autoStop  = document.getElementById('autoStop');
+const pngSaved  = document.getElementById('pngSaved');
+const pngElapsed= document.getElementById('pngElapsed');
+
+/* ====== DATA ====== */
+function seedPool(){
+  const arr=[
+    "DESHIELO ANTÁRTIDA","GLACIARES EN RETROCESO","RUPTURA DE PLATAFORMAS DE HIELO",
+    "FUSIÓN BASAL","BALANCE DE MASA NEGATIVO","AUMENTO DEL NIVEL DEL MAR",
+    "RÍO DE LA PLATA: TURBIDEZ ALTA","INTRUSIÓN SALINA","CIANOBACTERIAS RECURRENTES",
+    "SUDESTADAS E INUNDACIONES","PLUMAS DE SEDIMENTO DEL PARANÁ",
+    "MICROPLÁSTICOS EN SUPERFICIE","METALES EN SEDIMENTOS","EROSIÓN DE COSTA URBANA",
+    "ESTRATIFICACIÓN DE SALINIDAD","CALIDAD DE AGUA EN DESCENSO","DESCARGAS URBANAS Y PLUVIALES",
+    "GRADIENTES DE CLOROFILA","ACUÍFEROS: SALINIDAD VARIABLE","RECARGA LIMITADA EN COSTA",
+    "NITRATOS EN SUBTERRÁNEAS","PFAS EMERGENTES","EUTROFIZACIÓN EN EMBALSES",
+    "FLORACIONES ALGALES NOCIVAS","GEOSMINA Y OLORES EN RED","FÓSFORO TOTAL ELEVADO",
+    "E. COLI INDICADOR","DÉFICIT HÍDRICO PROLONGADO","CAUDALES MÍNIMOS HISTÓRICOS",
+    "EMBALSES CRÍTICOS","LITIO EN SALARES","DRENAJE ÁCIDO DE MINA","GESTIÓN DE RELAVES",
+    "SOBERANÍA DE DATOS HÍDRICOS","INTEROPERABILIDAD DE SENSORES","IA PARA CAUDALES",
+    "ALERTAS TEMPRANAS","SENTINEL-2 COLOR DEL AGUA","ALTIMETRÍA NIVELES",
+    "DATA CENTERS Y AGUA","HUELLA HÍDRICA DIGITAL","OBSOLESCENCIA PROGRAMADA",
+    "E-WASTE EN AUMENTO","DERECHO A REPARAR"
+  ];
+  pool = Array.from(new Set(arr.map(s=>s.toUpperCase())));
+}
+
+/* ====== AUDIO ====== */
+async function ensureGraph(){
+  if (!actx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    actx = new AC();
+  }
+  if (actx.state==='suspended') { try{ await actx.resume(); }catch(_){ } }
+  if (!analyser) {
+    analyser = actx.createAnalyser();
+    analyser.fftSize = 1024;
+    analyser.smoothingTimeConstant = 0.82;
+    buf = new Uint8Array(analyser.fftSize);
+  }
+  if (!sourceNode) {
+    sourceNode = actx.createMediaElementSource(audioEl);
+    sourceNode.connect(analyser);
+    analyser.connect(actx.destination);
+  }
+}
+function level(){
+  if (!analyser) return 0;
+  analyser.getByteTimeDomainData(buf);
+  let sum=0; for (let i=0;i<buf.length;i++){ const v=(buf[i]-128)/128; sum+=v*v; }
+  let rms=Math.sqrt(sum/buf.length); if (rms>0.6) rms=0.6;
+  return rms/0.6; // 0..1 aprox
+}
+function setStatus(){ statusEl.textContent=`Audio: ${actx?'OK':'STOP'} · Play: ${isPlaying?'ON':'OFF'}`; }
+
+/* ====== PNG ====== */
+function startPNG(){
+  exportFPS = Math.max(1, Math.min(60, Number(fpsIn.value)||30));
+  const t = Math.max(0, Number(framesObjIn.value)||0);
+  exportTarget = t>0 ? t : Infinity;
+  exportPNGs = true; saved=0; lastMs=0; startMs=performance.now();
+  pngStart.disabled=true; pngStop.disabled=false; pngStat.textContent=`GRABANDO @ ${exportFPS} FPS`;
+}
+function stopPNG(){
+  exportPNGs=false; pngStart.disabled=false; pngStop.disabled=true; pngStat.textContent='IDLE';
+}
+
+/* ====== UI handlers ====== */
+audioFile.addEventListener('change', e=>{
+  const f=e.target.files?.[0]; if(!f) return;
+  const url=URL.createObjectURL(f);
+  audioEl.src=url; audioEl.currentTime=0; audioEl.loop=false;
+  playBtn.disabled=false; syncBtn.disabled=false;
+  setStatus();
+});
+playBtn.addEventListener('click', async ()=>{
+  try{
+    await ensureGraph();
+    if (audioEl.paused){ await audioEl.play(); isPlaying=true; playBtn.textContent='PAUSE'; }
+    else { audioEl.pause(); isPlaying=false; playBtn.textContent='PLAY'; }
+    setStatus();
+  }catch(_){ alert('El navegador bloqueó el audio. Usá HTTPS o localhost.'); }
+});
+audioEl.addEventListener('ended', ()=>{
+  isPlaying=false; playBtn.textContent='PLAY'; setStatus();
+  if (exportPNGs && autoStop.checked) stopPNG();
+});
+syncBtn.addEventListener('click', async ()=>{
+  if (!audioEl.src){ alert('Cargá una pista de audio primero.'); return; }
+  try{
+    await ensureGraph();
+    // asegurar duración
+    let dur = audioEl.duration;
+    if (!isFinite(dur) || dur<=0){ try{ await audioEl.play(); await audioEl.pause(); }catch(_){ } dur = audioEl.duration; }
+    const fps = Math.max(1, Math.min(60, Number(fpsIn.value)||30));
+    if (isFinite(dur) && dur>0) framesObjIn.value = String(Math.max(1, Math.round(dur*fps)));
+    // reiniciar + PNG + play
+    audioEl.pause(); audioEl.currentTime=0;
+    if (!exportPNGs) startPNG();
+    await audioEl.play(); isPlaying=true; playBtn.textContent='PAUSE'; setStatus();
+  }catch(_){ alert('No se pudo iniciar la sincronización. Usá HTTPS/localhost y probá de nuevo.'); }
+});
+pngStart.addEventListener('click', startPNG);
+pngStop.addEventListener('click', stopPNG);
+window.addEventListener('keydown', e=>{ if(e.key==='s'||e.key==='S'){ exportPNGs?stopPNG():startPNG(); }});
+
+function clamp01(x){ return Math.max(0, Math.min(1, x)); }
+function sliderVal(sl){ return Number(sl.value)/100; }
+
+sens.oninput   = ()=>{ SENS=sliderVal(sens);       sensVal.textContent=SENS.toFixed(2); };
+bright.oninput = ()=>{ BRIGHT_SENS=sliderVal(bright); brightVal.textContent=BRIGHT_SENS.toFixed(2); };
+inv.oninput    = ()=>{ INVGAIN=sliderVal(inv);     invVal.textContent=INVGAIN.toFixed(2); };
+strobeCb.onchange = ()=>{ STROBE=strobeCb.checked; if(!STROBE){ strobeT=0; strobeCD=0; } };
+strobeSens.oninput= ()=>{ STROBE_SENS=sliderVal(strobeSens); strobeVal.textContent=STROBE_SENS.toFixed(2); };
+
+resetBtn.addEventListener('click', ()=>{
+  sens.value=140; bright.value=120; inv.value=120; strobeSens.value=120;
+  SENS=1.40; BRIGHT_SENS=1.20; INVGAIN=1.20; STROBE=false; strobeCb.checked=false;
+  sensVal.textContent=SENS.toFixed(2);
+  brightVal.textContent=BRIGHT_SENS.toFixed(2);
+  invVal.textContent=INVGAIN.toFixed(2);
+  strobeVal.textContent=STROBE_SENS.toFixed(2);
+});
+
+/* ====== ROW ====== */
+class Row{
+  constructor(y){
+    this.y=y; this.center=y+LINE/2;
+    this.base=(random()<0.35)?random(1,4):random(8,26);
+    this.jAmp=random(0.08,0.18);
+    this.jF=random(0.004,0.014);
+    this.nSeed=random(1e6);
+    this.inv=false; this.invT=0; this.invCD=0;
+    this.invBase=random(0.16,0.3);
+    this.invK=random(0.12,0.25);
+    this.invMin=random(4,10); this.invMax=random(14,26);
+    this.baseB=random([90,120,150,180,210,235]); // brillo base constante
+    this.prev=null;
+
+    this.content=this.makeLine(); this.w=textWidth(this.content);
+    this.next=this.makeLine(); this.w2=textWidth(this.next);
+    this.x=-Math.round(random(this.w));
+  }
+  tok(){
+    if (!pool.length) return '';
+    let t,tries=0;
+    do { t = pool[(Math.random()*pool.length)|0]; tries++; if(tries>10) break; } while(t===this.prev);
+    this.prev=t; return t;
+  }
+  makeLine(){
+    textSize(TEXT_SIZE);
+    let s='', last=null, target=width*3;
+    while(textWidth(s)<target){
+      const t=(this.tok()||'').toUpperCase();
+      if(last && t===last) continue;
+      s+=t+'    '; last=t;
+    }
+    return s;
+  }
+  speed(){
+    const t=frameCount;
+    const sinM=1 + this.jAmp*sin(t*this.jF);
+    const n=noise(t*0.003,this.nSeed), nM=1+(n-0.5)*0.16;
+    const L=level();
+    // NUEVO: influencia de audio en velocidad = L * (coef dependiente de SENS)
+    // SENS=0 => coef=0 (sin efecto), SENS≈1 => coef≈4.5, SENS=3 => fuerte
+    const coef = 4.5 * Math.pow(Math.max(0,SENS), 1.05);
+    let boost = 1 + L * coef;
+    if (L>0.8) boost = 1 + 0.8 * coef;
+    return this.base * sinM * nM * boost;
+  }
+  updInv(){
+    // INVGAIN=0 => nunca invierte
+    const g = Math.max(0, INVGAIN);
+    if (g<=0){ this.inv=false; this.invT=0; return; }
+
+    const L=level();
+    const thr = Math.max(0.02, this.invBase / (0.6 + 0.8*g)); // menor thr con g alto
+    const rising=(L-prevLevel)>0.02;
+    if(this.invCD>0) this.invCD--;
+
+    if(!this.inv){
+      if(L>thr && rising && this.invCD<=0){
+        const p=(L-thr) * (this.invK + 0.35*g); // prob sube con g
+        if(p>0 && random()<p){
+          this.inv=true;
+          this.invT=floor(random(this.invMin,this.invMax)*(0.8 + 0.4*g));
+          this.invCD=floor(10+random(8,18));
+        }
+      }
+    }else{
+      this.invT--; if(this.invT<=0) this.inv=false;
+    }
+  }
+  update(){
+    this.updInv();
+    this.x=Math.round(this.x+this.speed());
+    if(this.x>this.w){
+      this.x-=this.w;
+      this.content=this.next; this.w=this.w2;
+      this.next=this.makeLine(); this.w2=textWidth(this.next);
+    }
+  }
+  draw(){
+    textAlign(LEFT, CENTER);
+    const yBand=this.center-LINE/2, yText=this.center;
+
+    if(this.inv){
+      noStroke(); fill(255); rect(0,yBand,width,LINE);
+      fill(0); text(this.content,this.x,yText); text(this.content,this.x-this.w,yText);
+    }else{
+      // NUEVO: brillo audioreactivo puro (no altera el brillo base)
+      // BRIGHT_SENS=0 => sin efecto; sube solo con el nivel de audio
+      const L=level();
+      const liftMax = 235;                              // techo de aporte
+      const lift = liftMax * Math.pow(L, 0.96) * Math.pow(Math.max(0,BRIGHT_SENS), 1.05);
+      const col = Math.min(255, this.baseB + lift);
+      fill(col);
+      text(this.content,this.x,yText); text(this.content,this.x-this.w,yText);
+    }
+  }
+}
+
+/* ====== P5 ====== */
+function setup(){
+  pixelDensity(1); createCanvas(W,H); background(0);
+  textFont('monospace'); textSize(TEXT_SIZE); textLeading(LINE); noStroke();
+  seedPool();
+  for(let y=0;y<height;y+=LINE){ rows.push(new Row(y)); }
+}
+function draw(){
+  background(0);
+  for(const r of rows){ r.update(); r.draw(); }
+
+  // strobo opcional y dependiente de sensibilidad
+  if(STROBE && STROBE_SENS>0){
+    const L=level();
+    if(strobeCD>0) strobeCD--;
+    const thr=Math.max(0.05, 0.35 / Math.max(0.05, STROBE_SENS)); // con más sens, umbral baja
+    const rising=(L-prevLevel)>0.02;
+    if(strobeT<=0 && strobeCD<=0 && L>thr && rising){
+      const p=(0.10 + 0.30*STROBE_SENS) * L;
+      if(random()<p){ strobeT=floor(3 + L*16); strobeCD=floor(6 + 12*(1.0-L)); }
+    }
+    if(strobeT>0){ noStroke(); fill(255,190); rect(0,0,width,height); strobeT--; }
+  }
+
+  // UI state
+  const L=level(); lvlPill.textContent='LEVEL: '+L.toFixed(2); prevLevel=L;
+
+  // PNG export
+  if(exportPNGs){
+    const fps=Math.max(1,Math.min(60,Number(fpsIn.value)||30));
+    const delta=1000/fps, now=performance.now();
+    if(now-lastMs>=delta){
+      saveCanvas('frame_'+String(saved).padStart(5,'0')+'.png');
+      saved++; lastMs=now;
+      if(saved>=exportTarget) stopPNG();
+    }
+    pngSaved.textContent=`${saved} FRAMES`;
+    pngElapsed.textContent = fmtTime(now-startMs);
+  }
+}
+function fmtTime(ms){ const s=Math.floor(ms/1000), m=Math.floor(s/60), r=s%60; return `${String(m).padStart(2,'0')}:${String(r).padStart(2,'0')}`; }
+</script>
+</body>
+</html>
